@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+/build/
+/db/
+/output_files/
+/incremental_db/
+/simulation/
+/work/
+/transcript
+/*.wlf
