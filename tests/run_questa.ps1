@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $build = New-Item -ItemType Directory -Force -Path (Join-Path $root 'build/questa')
 $rtlNames = @('alu', 'control_unit', 'register_file', 'cpu_core',
-    'instruction_receiver', 'uart_rx', 'uart_tx', 'top')
+    'instruction_receiver', 'uart_rx', 'uart_tx', 'vga', 'top')
 $rtl = $rtlNames | ForEach-Object { Join-Path $root "$_.v" }
 $benchNames = $rtlNames | ForEach-Object { "tb_$_" }
 $benches = $benchNames | ForEach-Object { Join-Path $PSScriptRoot "$_.v" }

@@ -12,27 +12,31 @@ flowchart LR
     BUFFER --> LEDS["Red LEDs"]
     BUFFER --> TX["UART TX"]
     TX --> PC
+    KEY["KEY1 press latch"] -->|"IN"| CPU
+    CPU -->|"VOUT"| VGA["VGA timing and renderer"]
+    VGA --> MONITOR["VGA monitor"]
 ```
 
 ## Verilog modules
 
 | Module | Purpose |
 | --- | --- |
-| [`top`](top.v) | Connects the CPU and UART to the board clock and reset. Buffers each `OUT` byte for transmission and drives the eight red LEDs with the last output value. |
+| [`top`](top.v) | Connects the CPU, UART, and VGA logic to the board clock and reset. Latches `KEY1` presses and drives the red LEDs with the last `OUT` byte. |
 | [`uart_rx`](uart_rx.v) | Samples the incoming serial signal, converts each UART frame into an 8-bit byte, and reports an invalid stop bit. |
 | [`instruction_receiver`](instruction_receiver.v) | Combines two received bytes into a 16-bit instruction, high byte first, and signals when the word is ready. |
-| [`cpu_core`](cpu_core.v) | Executes each valid instruction by routing operands through the register file and ALU, writing a result or immediate to a register, or sending a register value to `OUT`. |
-| [`control_unit`](control_unit.v) | Decodes the opcode into signals that enable a register write, select an immediate, or request output. |
+| [`cpu_core`](cpu_core.v) | Executes each valid instruction and routes register, ALU, and peripheral data. |
+| [`control_unit`](control_unit.v) | Decodes the opcode into register write, operand selection, and I/O control signals. |
 | [`register_file`](register_file.v) | Stores sixteen 8-bit registers, provides two combinational read ports and one clocked write port, and clears all registers on reset. |
 | [`alu`](alu.v) | Computes 8-bit add, subtract, AND, OR, XOR, and NOT results. It also passes one operand through for `MOV`. |
 | [`uart_tx`](uart_tx.v) | Sends an `OUT` byte as a UART frame and signals when the transmitter is busy. |
+| [`vga`](vga.v) | Generates 640×480 VGA timing and draws a square and scrolling barriers from CPU-written coordinates. |
 
 ## What happens to one instruction
 
 1. **Python assembles the line.** [uart_cpu.py](uart_cpu.py) validates the source and turns a line such as `ADD R3, R1, R2` into the word `0x2312`. It sends the high byte `0x23` first, then the low byte `0x12`.
 2. **The FPGA receives each UART byte.** [uart_rx.v](uart_rx.v) passes the external RX signal through two flip-flops so the receiver can sample it in the FPGA clock domain. It checks the start bit, samples the eight data bits near their centers, then checks the stop bit. UART sends the least significant bit first *within each byte*. The CPU protocol sends the most significant *byte* first.
 3. **The FPGA assembles the instruction.** [instruction_receiver.v](instruction_receiver.v) saves the first byte and joins it with the next one. It raises `instruction_valid` for one system-clock cycle. A bad stop bit discards the partial instruction.
-4. **The CPU executes the word.** [control_unit.v](control_unit.v) decodes the opcode. [register_file.v](register_file.v) makes both source register values available as soon as their addresses are selected. [alu.v](alu.v) computes the result. [cpu_core.v](cpu_core.v) selects either the ALU result or the immediate byte and writes it to the destination register on the rising clock edge that consumes `instruction_valid`.
+4. **The CPU executes the word.** The decoder selects the operation, and the register file makes both source values available. The CPU writes the selected ALU result, immediate byte, or input-port value to the destination register on the rising edge that consumes `instruction_valid`. [CPU core](cpu_core.v)
 5. **An `OUT` updates the display and sends a reply.** [top.v](top.v) captures the selected source register in an output buffer. The buffer directly drives `LEDR0` through `LEDR7`, and [uart_tx.v](uart_tx.v) takes the byte when it is ready. The LEDs keep the captured value after TX finishes. Python reads one raw byte for each `OUT` and prints it in decimal and hex.
 
 ### What single-cycle means
@@ -54,6 +58,8 @@ All FPGA logic uses the same external system clock. The `CLK_HZ` and `BAUD_RATE`
 | --- | --- | --- | --- | --- |
 | Register | Opcode | Destination `Rd` | Source `Rs1` | Source `Rs2` |
 | Immediate | Opcode | Destination `Rd` | High four bits of immediate | Low four bits of immediate |
+| Input | `0xA` | Destination `Rd` | Unused | Input port |
+| VGA write | `0xB` | VGA port | Source `Rs1` | Unused |
 
 | Opcode | Assembly | Effect |
 | --- | --- | --- |
@@ -67,8 +73,10 @@ All FPGA logic uses the same external system clock. The `CLK_HZ` and `BAUD_RATE`
 | `0x7` | `NOT Rd, Rs1` | Invert the eight bits of `Rs1` and store the result in `Rd` |
 | `0x8` | `MOV Rd, Rs1` | Copy `Rs1` into `Rd` |
 | `0x9` | `OUT Rs1` | Display and transmit the byte in `Rs1` |
+| `0xA` | `IN Rd, port` | Read an input port into `Rd` |
+| `0xB` | `VOUT port, Rs1` | Write the byte in `Rs1` to a VGA port |
 
-The assembler fills unused fields with zero. For example, `OUT` uses the first source field and has no destination register. Reserved opcodes `0xA` through `0xF` behave like `NOP` in the FPGA.
+The assembler fills unused fields with zero. For example, `OUT` uses the first source field and has no destination register. Reserved opcodes `0xC` through `0xF` behave like `NOP` in the FPGA. See the [README](README.md#assembly-and-serial-protocol) for the VGA and button port mappings.
 
 ## How the assembler works
 
@@ -97,6 +105,13 @@ The four hex digits of `0x2312` are the opcode `2` for `ADD`, destination `3`, t
 
 [led_light.asm](led_light.asm) uses the same idea for 32 frames. Each pair of lines loads an LED bit mask into `R1` and displays it with `OUT R1`. A mask of `0x07` lights LEDs 0, 1, and 2, and `0xE0` lights LEDs 5, 6, and 7. Python's `--loop` option repeats the instructions and pauses after each reply so you can see the pattern.
 
+## Follow one VGA game update
+
+1. The PC initializes the game registers and commits the opening scene. It polls `KEY1` over UART while waiting to start. The FPGA holds a press until the CPU reads input port 0, so a short tap can arrive between polls. [Python runner](uart_cpu.py) · [Button latch](top.v)
+2. After the first press, the PC streams one copy of the game step per update. The CPU reads the button, adds gravity to the vertical velocity, and selects the upward velocity if it received a tap. It updates the square's Y and subtracts from the obstacle's X, then returns the two coordinates with consecutive `OUT` instructions. [Game assembly](flap.asm)
+3. Python checks the screen bounds and whether the square overlaps the solid part of the barrier. For a valid move, it stages the new positions with `VOUT` and commits the scene. Once the barrier leaves the left edge, Python respawns it at the right edge with a new gap height. On collision the last committed scene holds while Python waits for another press. [Game loop](uart_cpu.py)
+4. The VGA module captures committed coordinates at the start of vertical blanking. It compares each visible pixel against the square and barrier rectangles, driving all RGB channels high for white and low for black. A 25 MHz pixel enable produces 640×480 video at about 60 Hz, while the UART game loop targets 20 updates per second. [VGA renderer](vga.v)
+
 ## Run it on the board
 
 The **USB-Blaster** configures the FPGA through JTAG. The **USB serial adapter or ESP32 bridge** carries the assembly instructions and replies. The DE10-Lite uses Arduino `D0/RX` for incoming bytes, `D1/TX` for outgoing bytes, and a shared ground. The [README](README.md) has the wiring table. [cpu.qsf](cpu.qsf) maps the signals to physical pins, and [cpu.sdc](cpu.sdc) defines the 50 MHz timing constraint.
@@ -111,13 +126,15 @@ python uart_cpu.py led_light.asm --port COM3 --loop
 
 The first command prints `11 05 12 03 23 12 90 30`. The second prints `8 (0x08)`. The last command repeats the LED animation until **Ctrl+C**. The default loop delay is 0.12 seconds per frame. Add `--delay 0.20` for a slower animation.
 
+For the game, connect a VGA monitor and run `python uart_cpu.py flap.asm --port COM3 --play`. The [hardware checklist](README.md#play-the-vga-game) covers the expected picture, controls, and restart.
+
 ### What is saved on the FPGA
 
 Quartus builds the Verilog hardware design from [cpu.qpf](cpu.qpf). A `.sof` loads the design for the current power session. Programming the configuration flash with the `.pof` allows the board to load the CPU design at power-up. The assembly files stay on the PC. The PC sends them again whenever you run the Python script, and a reset clears the values they wrote into the CPU registers. [MAX 10 configuration guide](https://www.intel.com/programmable/technical-pdfs/683105.pdf#page=31)
 
 ## Verify it in simulation
 
-[tests/tb_top.v](tests/tb_top.v) sends the demo over a simulated UART wire, decodes the reply, and checks that the LEDs show `0x08`. The other Verilog testbenches cover decoding, register reads and writes, arithmetic wraparound, UART framing, and reset. The Python tests check instruction encoding, serial replies, and loop behavior.
+The top-level testbench sends the demo over simulated UART and checks the `0x08` reply and LED pattern. It also tests the button latch and VGA scene writes through the serial instruction path. The VGA bench checks sync timing, black blanking, and scene changes between frames. The Python tests cover instruction encoding, serial replies, and game collisions and restart. [UART integration bench](tests/tb_top.v) · [VGA bench](tests/tb_vga.v) · [Python tests](tests/test_uart_cpu.py)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tests/run_questa.ps1

@@ -9,10 +9,11 @@ module tb_top #(
     reg clk = 1'b0;
     always #CLK_HALF_NS clk = ~clk;
     reg reset_n = 1'b0;
+    reg flap_n = 1'b1;
     reg rx = 1'b1;
     wire tx;
     wire [7:0] leds;
-    reg [7:0] received [0:7];
+    reg [7:0] received [0:15];
     reg [7:0] sampled_byte;
     integer received_count = 0;
     integer instruction_count = 0;
@@ -20,7 +21,8 @@ module tb_top #(
     reg previous_valid = 1'b0;
 
     top #(.CLK_HZ(CLK_HZ), .BAUD_RATE(BAUD_RATE)) dut (
-        .clk(clk), .reset_n(reset_n), .uart_rx(rx), .uart_tx(tx), .leds(leds)
+        .clk(clk), .reset_n(reset_n), .flap_n(flap_n),
+        .uart_rx(rx), .uart_tx(tx), .leds(leds)
     );
     `include "checks.vh"
 
@@ -117,10 +119,15 @@ module tb_top #(
         force dut.tx_accept = 1'b0;
         send_word(16'h9020);
         send_byte(8'h1F);
+        flap_n = 1'b0;
+        #BIT_NS;
+        flap_n = 1'b1;
+        check(dut.flap_pending, "KEY1 press was not latched before reset");
         check(instruction_count == 9 && dut.tx_pending, "partial word or pending reply setup failed");
         reset_n = 1'b0;
         #BIT_NS;
         check(!dut.tx_pending && leds == 8'h00, "reset did not clear the reply and LEDs");
+        check(!dut.flap_pending, "reset did not clear the latched KEY1 press");
         release dut.tx_accept;
         reset_n = 1'b1;
         #BIT_NS;
@@ -135,6 +142,36 @@ module tb_top #(
         #(BIT_NS * 12);
         check(leds == 8'hA5 && received_count == 7 && received[6] == 8'hA5,
               "LEDs did not retain the displayed register byte");
+        flap_n = 1'b0;
+        #BIT_NS;
+        flap_n = 1'b1;
+        send_word(16'hA101);
+        send_word(16'h9010);
+        send_word(16'hA100);
+        send_word(16'h9010);
+        flap_n = 1'b0;
+        #BIT_NS;
+        send_word(16'hA100);
+        send_word(16'h9010);
+        send_word(16'hA100);
+        send_word(16'h9010);
+        flap_n = 1'b1;
+        #(BIT_NS * 12);
+        check(received_count == 11 && received[7] == 8'h00 && received[8] == 8'hFF &&
+              received[9] == 8'hFF && received[10] == 8'h00,
+              "IN did not retain a tap, consume it once, or ignore a held key");
+
+        send_word(16'h1138);
+        send_word(16'h12AC);
+        send_word(16'h131E);
+        send_word(16'hB010);
+        send_word(16'hB120);
+        send_word(16'hB230);
+        send_word(16'hB300);
+        #17_000_000;
+        check(dut.display.scene_visible && dut.display.active == 24'h1EAC38,
+              "UART VOUT did not commit the scene");
+        check(received_count == 11 && leds == 8'h00, "VOUT changed the UART or LEDs");
         $display("PASS tb_top");
         $finish;
     end

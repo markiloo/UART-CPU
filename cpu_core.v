@@ -4,7 +4,13 @@ module cpu_core (
     input      [15:0] instruction,
     input             instruction_valid,
     output            out_valid,
-    output      [7:0] out_data
+    output      [7:0] out_data,
+    output            port_read_valid,
+    output      [3:0] port_read_address,
+    input       [7:0] port_read_data,
+    output            video_write_valid,
+    output      [3:0] video_write_address,
+    output      [7:0] video_write_data
 );
     wire [3:0] opcode = instruction[15:12];
     wire [7:0] a;
@@ -13,14 +19,19 @@ module cpu_core (
     wire       register_write;
     wire       use_immediate;
     wire       output_request;
+    wire       port_read;
+    wire       video_write;
     wire       execute = instruction_valid && !reset;
-    wire [7:0] write_data = use_immediate ? instruction[7:0] : alu_result;
+    wire [7:0] write_data = port_read ? port_read_data :
+                            use_immediate ? instruction[7:0] : alu_result;
 
     control_unit decoder (
         .opcode(opcode),
         .register_write(register_write),
         .use_immediate(use_immediate),
-        .output_request(output_request)
+        .output_request(output_request),
+        .port_read(port_read),
+        .video_write(video_write)
     );
 
     register_file regs (
@@ -45,4 +56,9 @@ module cpu_core (
     // The receiver of this interface captures out_data on the execution edge.
     assign out_valid = execute && output_request;
     assign out_data = a;
+    assign port_read_valid = execute && port_read;
+    assign port_read_address = instruction[3:0];
+    assign video_write_valid = execute && video_write;
+    assign video_write_address = instruction[11:8];
+    assign video_write_data = a;
 endmodule

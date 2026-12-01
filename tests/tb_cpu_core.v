@@ -12,7 +12,8 @@ module tb_cpu_core;
 
     cpu_core dut (
         .clk(clk), .reset(reset), .instruction(instruction),
-        .instruction_valid(instruction_valid), .out_valid(out_valid), .out_data(out_data)
+        .instruction_valid(instruction_valid), .out_valid(out_valid), .out_data(out_data),
+        .port_read_data(8'h00)
     );
     `include "checks.vh"
 
@@ -55,7 +56,7 @@ module tb_cpu_core;
         issue(16'h9030, 1, 8'h0F);
         issue(16'h803F, 0, 0);
         issue(16'h0333, 0, 0);
-        issue(16'hA333, 0, 0);
+        issue(16'hC333, 0, 0);
         issue(16'h9F3F, 1, 8'h0F);
         issue(16'h9000, 1, 8'h0F);
 
