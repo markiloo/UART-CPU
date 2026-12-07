@@ -1,0 +1,203 @@
+\documentclass[letterpaper,conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+
+\hypersetup{
+  pdftitle={A UART-Streamed Single-Cycle 8-Bit CPU for the DE10-Lite FPGA},
+  pdfauthor={Marc Adrian D. Ignacio}
+}
+
+\newcommand{\hex}[1]{\texttt{0x#1}}
+
+\begin{document}
+
+\title{A UART-Streamed Single-Cycle 8-Bit CPU\\for the DE10-Lite FPGA}
+\author{\IEEEauthorblockN{Marc Adrian D. Ignacio}
+\IEEEauthorblockA{\textit{ECCE Department, Ateneo De Manila University}\\
+\href{mailto:marc.ignacio@student.ateneo.edu}{marc.ignacio@student.ateneo.edu}}}
+\maketitle
+
+\begin{abstract}
+This paper presents a Verilog implementation of a single-cycle 8-bit CPU on the DE10-Lite FPGA. A Python assembler streams 16-bit instructions over a 9600-baud UART link, allowing programs to change without rebuilding the FPGA image. The core provides sixteen writable registers, arithmetic and logic operations, and instructions for serial and LED output, push-button input, and VGA scene updates. Once an instruction has arrived, the core commits its effect on one rising clock edge. An arithmetic demonstration, an LED animation, and a flap-controlled VGA game exercise the instruction and peripheral interfaces. In RTL simulation, the arithmetic demonstration returned the byte \hex{08} and lit only LEDR3. Quartus placed and routed the full design using 760 logic elements and reported a worst-case setup slack of 7.186~ns at the 50~MHz target clock.
+\end{abstract}
+
+\begin{IEEEkeywords}
+computer architecture, FPGA, single-cycle CPU, UART, Verilog, VGA
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+A small CPU can make the relationship between an assembly instruction and its hardware effects visible on a development board. In this project, a host sends the instruction words, and the FPGA executes them as they arrive. An output instruction exposes the result both on the board's red LEDs and as a serial byte that the host can inspect. The host supplies instruction order and repetition, which eliminates the need for an instruction store or a program counter in the FPGA design.
+
+The implementation targets the Terasic DE10-Lite and its MAX~10 FPGA \cite{terasic}. The three demonstrations progress from reading one arithmetic result to animating the LEDs and coordinating input, arithmetic, and video in an interactive game. This paper describes the data path and serial protocol, explains the division of work between host and FPGA, and reports functional simulation and post-fit timing results.
+
+\section{Processor Architecture}
+
+\subsection{Instruction Path}
+
+Fig.~\ref{fig:architecture} shows the path from the host to the peripherals. A 3.3-V USB-to-UART adapter connects the host to the board's Arduino D0/RX and D1/TX pins through a shared ground. The onboard USB-Blaster loads the FPGA image. The hardware uses the board's 50~MHz clock, with a clock enable for pixel timing. Pressing KEY0 asserts reset. A two-stage reset circuit synchronizes release to the system clock.
+
+\begin{figure}[t]
+\centering
+\setlength{\unitlength}{1pt}
+\begin{picture}(246,131)
+  \put(74,111){\framebox(98,18){\footnotesize Python host}}
+  \put(1,1){\framebox(244,98){}}
+  \put(9,91){\makebox(0,0)[l]{\scriptsize DE10-Lite FPGA}}
+  \put(115,111){\vector(0,-1){33}}
+  \put(109,106){\makebox(0,0)[r]{\scriptsize UART request}}
+  \put(81,59){\framebox(84,19){\footnotesize RX and word assembly}}
+  \put(123,59){\vector(0,-1){10}}
+  \put(89,30){\framebox(68,19){\footnotesize CPU core}}
+  \put(20,30){\framebox(53,19){\footnotesize KEY1 latch}}
+  \put(73,39){\vector(1,0){16}}
+  \put(172,30){\framebox(65,19){\footnotesize LED / TX}}
+  \put(157,39){\vector(1,0){15}}
+  \put(204,49){\line(0,1){57}}
+  \put(204,106){\line(-1,0){72}}
+  \put(132,106){\vector(0,1){5}}
+  \put(209,106){\makebox(0,0)[l]{\scriptsize UART reply}}
+  \put(123,30){\vector(0,-1){9}}
+  \put(89,3){\framebox(68,18){\footnotesize VGA renderer}}
+\end{picture}
+\caption{Instruction and I/O paths in the host--FPGA system.}
+\label{fig:architecture}
+\end{figure}
+
+The UART receiver synchronizes the asynchronous RX signal through two flip-flops, checks the start bit near its midpoint, and samples the data bits and stop bit. The instruction receiver pairs consecutive valid bytes, most significant byte first, and asserts a one-cycle instruction-valid pulse when a word is complete. A stop-bit error clears any saved first byte. UART transmits the least significant bit first within each byte.
+
+The core decodes the opcode, reads two operands through combinational register ports, and computes the result in an 8-bit arithmetic logic unit (ALU). On the edge that consumes the valid pulse, the core writes the selected result, immediate, or input value to the destination register, or presents a peripheral write for capture. All sixteen registers, including R0, are writable and cleared by reset. Addition and subtraction wrap modulo $2^8$.
+
+Fig.~\ref{fig:rtl-screenshots} shows two Quartus RTL Viewer screenshots from the earlier LED-only revision \cite{designslides}. The top-level view traces UART input through the receiver, instruction receiver, and CPU to the transmit buffer and LEDs. The expanded core view shows the ALU, opcode decoder, and register file. The current revision adds the button and VGA paths shown in Fig.~\ref{fig:architecture}.
+
+\subsection{Instruction Set}
+
+The high nibble of each word is the opcode. In the register format, bits [11:8] select the destination, bits [7:4] select source A, and bits [3:0] select source B. \texttt{LDI} uses the low byte as an immediate. \texttt{IN} uses the low nibble as the port number, and \texttt{VOUT} uses bits [11:8] as the port number. Table~\ref{tab:isa} lists the implemented instructions. Reserved opcodes \hex{C} through \hex{F} have no effect.
+
+\begin{table}[t]
+\caption{Instruction Set}
+\label{tab:isa}
+\centering
+\footnotesize
+\begin{tabular}{@{}lll@{}}
+\hline
+Op. & Assembly & Operation \\
+\hline
+\texttt{0} & \texttt{NOP} & No operation \\
+\texttt{1} & \texttt{LDI Rd, imm} & Load immediate byte \\
+\texttt{2}, \texttt{3} & \texttt{ADD/SUB Rd, Ra, Rb} & Add or subtract \\
+\texttt{4}--\texttt{6} & \texttt{AND/OR/XOR Rd, Ra, Rb} & Bitwise operations \\
+\texttt{7} & \texttt{NOT Rd, Ra} & Bitwise complement \\
+\texttt{8} & \texttt{MOV Rd, Ra} & Copy source register \\
+\texttt{9} & \texttt{OUT Ra} & Update LEDs and reply \\
+\texttt{A} & \texttt{IN Rd, port} & Read input port \\
+\texttt{B} & \texttt{VOUT port, Ra} & Write video port \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Serial and Button I/O}
+
+The host assembler parses case-insensitive mnemonics and validates operand counts, register names, immediates, and port numbers. It can print the encoded byte stream or open the serial link through pySerial \cite{pyserial}. In single-pass and LED animation modes, it reads one reply after each \texttt{OUT} before sending the next instruction. Game mode sends a batch and reads the expected number of replies in order. Both modes report incomplete writes and missing replies.
+
+On the FPGA, \texttt{OUT} copies source A to a one-byte transmit buffer whose value also drives LEDR0 through LEDR7. The LEDs retain that value until the next \texttt{OUT} or reset. The transmit path can send one reply in the time it takes to receive half of a two-byte instruction, so nominal back-to-back requests do not overrun it. The protocol has no checksum or synchronization marker. If a byte is lost or inserted and word alignment is uncertain, the board can be reset with the line idle before restarting the host program.
+
+Input port 0 returns \hex{FF} once for a pending KEY1 press and \hex{00} otherwise. A synchronized falling edge sets the pending bit, and reading the port consumes it. This captures a tap between host polls. Multiple taps before a read can merge into one event. The remaining input ports return zero.
+
+\section{VGA and Demonstration Programs}
+
+\subsection{Video Timing and Scene Updates}
+
+The VGA module produces a $640\times480$ active display with $800\times525$ total pixel periods per frame. A 25~MHz pixel enable derived from the 50~MHz clock gives a calculated refresh rate of approximately 59.52~Hz. The renderer compares the current position with the player square and the barrier regions. It drives all RGB bits high for white and low for black.
+
+The game uses $4\times4$-pixel cells. Video ports 0, 1, and 2 stage the player's Y coordinate, the barrier's biased X coordinate, and the gap's top Y coordinate. A write to port 3 copies these values to a pending scene. The VGA logic adopts the scene at the start of vertical blanking so all three coordinates change together between displayed frames. The barrier's X value is biased by its width, enabling it to move fully off the left edge with an unsigned byte.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/quartus-rtl-top.png}\\[-0.1em]
+{\footnotesize (a)}\par\smallskip
+\includegraphics[width=0.92\textwidth]{figures/quartus-rtl-core.png}\\[-0.1em]
+{\footnotesize (b)}
+\caption{Quartus RTL Viewer screenshots of the LED-only revision. (a) Top-level UART, CPU, and LED logic. The labeled regions are annotations from the project presentation. (b) Expanded CPU core showing the ALU, decoder, writeback multiplexer, and register file.}
+\label{fig:rtl-screenshots}
+\end{figure*}
+
+\subsection{Arithmetic and LED Animation}
+
+The arithmetic program loads 5 and 3, adds the values, and issues \texttt{OUT R3}. The assembler emits \texttt{11 05 12 03 23 12 90 30}. The FPGA replies with \hex{08}, which also lights LEDR3 because bit 3 is the only set bit. The LED animation repeats 32 pairs of \texttt{LDI} and \texttt{OUT} instructions. Each pair writes an LED mask, and the host holds each frame for 120~ms by default before sending the next pair.
+
+\subsection{Flap-Controlled Game}
+
+The host initializes the registers and polls KEY1 to start. Each update streams a nine-instruction program that reads the button, adds gravity to the player's vertical velocity, substitutes a flap velocity when a tap is pending, advances the player and barrier, and returns two coordinates. The button's \hex{FF} or \hex{00} mask selects the velocity without a branch using
+\begin{equation}
+v' = v_g \mathbin{\oplus} \bigl((v_g \mathbin{\oplus} v_f) \land m\bigr),
+\label{eq:velocity}
+\end{equation}
+where $v_g$ is the velocity after adding gravity, $v_f$ is the flap velocity, and $m$ is the button mask. The core stores the negative flap velocity as \hex{FA}, the 8-bit two's-complement encoding of $-6$.
+
+The host checks the screen bounds and barrier overlap from the returned coordinates. For a valid move, it commits the scene. When a barrier clears the left edge, it respawns at the right with the next gap height. On collision, the host stops committing scenes and waits for a KEY1 press to restart. Keeping these conditional operations on the host allows the FPGA to use the same instruction path for the game and the arithmetic demo.
+
+\section{Verification and Implementation Results}
+
+\subsection{Functional Verification}
+
+Nine Verilog testbenches cover the ALU, control unit, register file, CPU core, instruction receiver, UART RX and TX, VGA renderer, and board-level integration. All nine passed in Questa. The top-level bench passed at 50~MHz with 9600 baud and at 25~MHz with 1~Mbaud. It verified the arithmetic reply and LED pattern, ordered consecutive replies, reset behavior, KEY1 event consumption, and a VGA scene commit through the UART interface. The VGA bench checked RGB output and sync timing across complete frames.
+
+Eleven Python unit tests passed, covering all instruction encodings, operand validation, simulated serial transactions, and game collision and restart behavior. The repository provides the simulation runner at \path{tests/run_questa.ps1} and the host checks through \texttt{python -m unittest discover -s tests}. The project documentation also records a physical DE10-Lite demonstration of the game \cite{project}.
+
+\subsection{FPGA Utilization and Timing}
+
+Quartus Prime Lite 25.1 compiled the complete design for the 10M50DAF484C7G device with a 20.000~ns clock period. Table~\ref{tab:fit} summarizes the post-fit reports \cite{quartusrun}. The design uses 760 of 49,760 logic elements, or approximately 1.53\% of the device. The positive setup and hold slacks apply to the constrained clock paths. Asynchronous inputs and externally unclocked outputs are covered by the false-path exceptions in the project constraints. The reported maximum frequency is a timing analysis estimate for the fitted clock domain.
+
+\begin{table}[t]
+\caption{Post-Fit Utilization and Timing}
+\label{tab:fit}
+\centering
+\footnotesize
+\begin{tabular}{@{}lr@{}}
+\hline
+Metric & Result \\
+\hline
+Logic elements & 760 / 49,760 \\
+Dedicated logic registers & 404 \\
+Embedded memory bits & 0 \\
+PLL blocks & 0 \\
+Target system clock & 50.00~MHz \\
+Worst setup slack & $+7.186$~ns \\
+Worst hold slack & $+0.148$~ns \\
+$F_{\mathrm{max}}$ at slow 85~$^\circ$C corner & 78.04~MHz \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Throughput and Limitations}
+
+The system-clock period is 20~ns. The UART link serializes each instruction as two 10-bit frames, each containing a start bit, eight data bits, and a stop bit. At 9600 baud, each instruction takes about 2.08~ms on the incoming wire, limiting the ideal receive rate to 480 instructions per second.
+
+A game update takes about 26~ms on the link for nine step instructions, two replies, and three draw instructions when one reply overlaps reception. Host and USB delays can extend the 50~ms target update interval.
+
+\section{Conclusion}
+
+The design executes each received word on one system-clock edge and keeps the datapath observable through UART and LEDs. Button input and synchronized VGA scene updates extend the same interface to an interactive application. RTL tests and post-fit reports show functional operation and timing closure at the 50~MHz design clock. The serial protocol sets the practical instruction rate, and the host supplies program control. These choices keep the FPGA implementation compact and allow the demonstrations to share one bitstream.
+
+\begin{thebibliography}{00}
+\raggedright
+\bibitem{terasic}
+Terasic Inc., \emph{DE10-Lite User Manual}, Jun. 2020. [Online]. Available: \href{https://www.mouser.com/datasheet/3/996/1/DE10-Lite_User_Manual.pdf}{mouser.com (manufacturer's manual)}.
+
+\bibitem{designslides}
+M. A. D. Ignacio, ``Single-cycle CPU with programmable LED lights,'' project presentation, slides 7 and 9.
+
+\bibitem{pyserial}
+pySerial Project, ``pySerial API,'' \emph{pySerial 3.5 Documentation}. [Online]. Available: \url{https://pyserial.readthedocs.io/en/latest/pyserial_api.html}
+
+\bibitem{project}
+M. A. D. Ignacio, ``UART CPU for the DE10-Lite,'' project source code, testbenches, and documentation, Git revision \texttt{e9b6a65}, 2026.
+
+\bibitem{quartusrun}
+Altera Quartus Prime Lite 25.1, ``Fitter Summary and Timing Analyzer Reports,'' generated for project revision \texttt{cpu}, device 10M50DAF484C7G, Dec. 2026.
+\end{thebibliography}
+
+\end{document}
